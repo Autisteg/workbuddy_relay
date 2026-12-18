@@ -136,7 +136,13 @@ class MainActivity : Activity() {
                 }.setNegativeButton("取消", null).show()
         }
 
-        button("立即签到领积分") { work { val result = Upstream.checkin(); Upstream.credits(); runOnUiThread { status.text = result } } }
+        button("立即签到领积分") {
+            work {
+                val result = Upstream.checkin()
+                runCatching { Upstream.credits() }
+                runOnUiThread { status.text = result }
+            }
+        }
         button("刷新积分") { work { val value = Upstream.credits(); runOnUiThread { status.text = "当前积分：$value" } } }
         button("更新动态模型") { work { Upstream.models() } }
         button("手动添加模型（目录为空时用）") { addManualModel() }

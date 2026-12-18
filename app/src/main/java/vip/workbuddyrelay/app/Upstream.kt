@@ -5,12 +5,38 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
+import kotlin.math.roundToLong
+
+data class CheckinStatus(
+    val active: Boolean,
+    val todayCheckedIn: Boolean,
+    val dailyCredit: Long = 0,
+    val todayCredit: Long = 0,
+    val streakDays: Long = 0
+)
 
 object Upstream {
     const val CN="https://copilot.tencent.com"
+    const val CN_BILLING="https://www.codebuddy.cn"
     const val GLOBAL="https://www.workbuddy.ai"
+    const val APP_VERSION="5.8.3"
+    private const val DEVICE_NAMESPACE="workbuddy-relay/device/v1"
+    private val DEVICE_SALT_REGEX=Regex("^[0-9a-f]{64}$")
+
     fun base(a:Account)=if(a.global)GLOBAL else CN
-    fun common(global:Boolean=false):MutableMap<String,String> {val origin=if(global)GLOBAL else "https://www.codebuddy.cn";return linkedMapOf("Content-Type" to "application/json","Accept" to "application/json, text/plain, */*","X-Requested-With" to "XMLHttpRequest","Origin" to origin,"Referer" to "$origin/","User-Agent" to "CLI/2.63.2 CodeBuddy/2.63.2")}
+    fun billingBase(a:Account)=if(a.global)GLOBAL else CN_BILLING
+    fun isDeviceSalt(salt:String):Boolean=DEVICE_SALT_REGEX.matches(salt)
+
+    /** 派生稳定、按账号隔离的 36 位小写十六进制设备标识（对齐 dsh-connect-workbuddy）。 */
+    fun deviceId(uid:String,purpose:String,salt:String):String {
+        if(uid.isBlank()||!isDeviceSalt(salt))return ""
+        val digest=MessageDigest.getInstance("SHA-256")
+            .digest("$DEVICE_NAMESPACE\u0000$salt\u0000$purpose\u0000$uid".toByteArray(Charsets.UTF_8))
+        return digest.joinToString(""){"%02x".format(it)}.take(36)
+    }
+
+    fun common(global:Boolean=false):MutableMap<String,String> {val origin=if(global)GLOBAL else CN_BILLING;return linkedMapOf("Content-Type" to "application/json","Accept" to "application/json, text/plain, */*","X-Requested-With" to "XMLHttpRequest","Origin" to origin,"Referer" to "$origin/","User-Agent" to "CLI/2.63.2 CodeBuddy/2.63.2")}
     fun headers(a:Account):MutableMap<String,String> =common(a.global).apply{
         put("Authorization","Bearer ${a.accessToken}")
         if(a.uid.isNotBlank())put("X-User-Id",a.uid)else put("X-No-User-Id","1")
@@ -24,16 +50,42 @@ object Upstream {
         headers.forEach{(k,v)->c.setRequestProperty(k,v)};c.setRequestProperty("Accept-Encoding","identity")
         try{if(body!=null){c.doOutput=true;val bytes=body.toByteArray(Charsets.UTF_8);c.setFixedLengthStreamingMode(bytes.size);c.outputStream.use{it.write(bytes)}};return c}catch(e:Exception){c.disconnect();throw e}
     }
+
+    /** 解析 HTTP 状态与响应体，保留业务错误 msg 以便签到等调用方识别幂等提示。 */
+    fun parseRootResponse(status:Int,text:String):JSONObject {
+        val parsed=try{JSONObject(text)}catch(_:Exception){null}
+        if(status !in 200..299){
+            val lower=text.lowercase()
+            if(status==401&&(lower.contains("<html")||lower.contains("openresty")||lower.contains("apisix"))){
+                throw RelayError(401,"网关边缘拒绝（HTTP 401），请刷新令牌或稍后重试","gateway_auth")
+            }
+            val code=parsed?.optInt("code",0)?:0
+            val msg=parsed?.let{it.str("msg").ifBlank{it.str("message")}}.orEmpty()
+            val mapped=if(status in listOf(400,401,402,403,429))status else 502
+            val label=if(msg.isNotBlank())"上游 HTTP $status：$msg" else "上游 HTTP $status"
+            throw RelayError(mapped,label,if(code!=0)"business_error" else "upstream_error")
+        }
+        if(parsed==null)throw RelayError(502,"上游响应不是 JSON 对象")
+        // 有些端点（国际版模型目录）没有 code 字段，只在存在时才校验。
+        if(parsed.has("code")){
+            val code=parsed.optInt("code",0)
+            if(code!=0){
+                val msg=parsed.str("msg").ifBlank{parsed.str("message")}
+                val label=if(msg.isNotBlank())"上游业务错误 $code：$msg" else "上游业务错误 $code"
+                throw RelayError(502,label,"business_error")
+            }
+        }
+        return parsed
+    }
+
     /** 读取完整响应体并做统一的错误检查；不假设 data 的形状。 */
     fun root(url:String,method:String,headers:Map<String,String>,body:String?=null):JSONObject {
         val c=open(url,method,headers,body)
-        try {val status=c.responseCode
-            if(status !in 200..299)throw RelayError(if(status in listOf(401,403,402,429))status else 502,"上游 HTTP $status")
-            val text=c.inputStream.bufferedReader().use{it.readText()}
-            val parsed=try{JSONObject(text)}catch(_:Exception){throw RelayError(502,"上游响应不是 JSON 对象")}
-            // 有些端点（国际版模型目录）没有 code 字段，只在存在时才校验。
-            if(parsed.has("code")){val code=parsed.optInt("code",0);if(code!=0)throw RelayError(502,"上游业务错误 $code","business_error")}
-            return parsed
+        try {
+            val status=c.responseCode
+            val stream=if(status in 200..299)c.inputStream else (c.errorStream?:c.inputStream)
+            val text=stream?.bufferedReader()?.use{it.readText()}?:""
+            return parseRootResponse(status,text)
         }finally{c.disconnect()}
     }
     fun envelope(url:String,method:String,headers:Map<String,String>,body:String?=null):JSONObject {
@@ -49,23 +101,134 @@ object Upstream {
         val n=a.copy(accessToken=token,refreshToken=d.str("refreshToken").ifBlank{a.refreshToken},domain=d.str("domain").ifBlank{a.domain},expiresAt=if(d.optLong("expiresIn")>0)System.currentTimeMillis()/1000+d.getLong("expiresIn")else maxOf(a.expiresAt,System.currentTimeMillis()/1000+300))
         Store.replaceRefreshed(a,n);Logs.add("访问令牌已刷新");return n
     }
-    private fun billingHeaders(a:Account)=headers(a).apply { put("Accept","application/json") }
+
+    /** 计费与签到请求头：对齐 dsh-connect-workbuddy 的 WorkBuddy 客户端自称与设备对。 */
+    fun billingHeaders(a:Account,salt:String=Store.config.deviceSalt):MutableMap<String,String> {
+        val origin=billingBase(a)
+        return linkedMapOf(
+            "Authorization" to "Bearer ${a.accessToken}",
+            "Accept" to "application/json",
+            "Content-Type" to "application/json",
+            "User-Agent" to "WorkBuddy/$APP_VERSION",
+            "X-Requested-With" to "XMLHttpRequest",
+            "X-CodeBuddy-Request" to "1",
+            "Accept-Language" to if(a.global)"en-US" else "zh-CN",
+            "Origin" to origin,
+            "Referer" to "$origin/",
+            "X-Agent-Purpose" to "conversation",
+            "X-IDE-Name" to "WorkBuddy",
+            "X-IDE-Type" to "WorkBuddy",
+            "X-IDE-Version" to APP_VERSION,
+            "X-Product" to "WorkBuddy"
+        ).apply {
+            if(a.uid.isNotBlank())put("X-User-Id",a.uid)
+            if(a.enterpriseId.isNotBlank()){
+                put("X-Enterprise-Id",a.enterpriseId)
+                put("X-Tenant-Id",a.enterpriseId)
+            }
+            if(a.domain.isNotBlank())put("X-Domain",a.domain)
+            if(a.uid.isNotBlank()&&isDeviceSalt(salt)){
+                put("X-Machine-ID",deviceId(a.uid,"machine",salt))
+                put("X-Session-ID",deviceId(a.uid,"session",salt))
+            }
+        }
+    }
+
+    fun parsePersonalCredits(d:JSONObject):Long {
+        val root=d.optJSONObject("Response")?.optJSONObject("Data")?:d
+        val rows=root.optJSONArray("Accounts")?:d.optJSONArray("Accounts")?:JSONArray()
+        var total=0.0
+        for(i in 0 until rows.length()){
+            val x=rows.optJSONObject(i)?:continue
+            val unit=x.str("Unit").trim().lowercase()
+            if(unit.isNotBlank()&&unit!="credit"&&unit!="credits")continue
+            fun num(key:String):Double {
+                val p=x.str("${key}Precise").toDoubleOrNull()
+                return p?:x.optDouble(key,0.0)
+            }
+            val cycle=num("CycleCapacitySize")
+            val remain=if(cycle>0)num("CycleCapacityRemain")
+                else if(x.has("CycleCapacityRemain")||x.has("CycleCapacityUsed")||x.has("CycleCapacityRemainPrecise"))num("CycleCapacityRemain")
+                else num("CapacityRemain")
+            total+=remain.coerceAtLeast(0.0)
+        }
+        return total.roundToLong()
+    }
+
+    fun parseEnterpriseCredits(d:JSONObject):Long? {
+        val inner=d.optJSONObject("Data")?:d
+        if(!inner.has("limitNum")||!inner.has("credit"))return null
+        val limit=inner.optDouble("limitNum",Double.NaN)
+        val used=inner.optDouble("credit",Double.NaN)
+        if(!limit.isFinite()||!used.isFinite())return null
+        return (limit-used).coerceAtLeast(0.0).roundToLong()
+    }
+
     fun credits():Long {
         var a=ready()
         fun request():Long {
-            val fmt=java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",java.util.Locale.US)
-            val now=fmt.format(java.util.Date());val end=fmt.format(java.util.Date(System.currentTimeMillis()+365L*101*24*3600*1000))
-            val body=JSONObject().put("PageNumber",1).put("PageSize",100).put("ProductCode","p_tcaca").put("Status",JSONArray().put(0).put(3)).put("PackageEndTimeRangeBegin",now).put("PackageEndTimeRangeEnd",end)
-            val d=envelope((if(a.global)GLOBAL else "https://www.codebuddy.cn")+"/v2/billing/meter/get-user-resource","POST",billingHeaders(a),body.toString())
-            val root=d.optJSONObject("Response")?.optJSONObject("Data")?:d;val rows=root.optJSONArray("Accounts")?:d.optJSONArray("Accounts")?:JSONArray();var total=0L
-            for(i in 0 until rows.length()){val x=rows.optJSONObject(i)?:continue;val cycle=x.optLong("CycleCapacitySize");val remain=if(cycle>0)x.optLong("CycleCapacityRemain")else if(x.has("CycleCapacityRemain")||x.has("CycleCapacityUsed"))x.optLong("CycleCapacityRemain")else x.optLong("CapacityRemain");total+=remain.coerceAtLeast(0)}
+            val total=if(a.enterpriseId.isNotBlank()){
+                val d=envelope(billingBase(a)+"/billing/meter/get-enterprise-user-usage","POST",billingHeaders(a),"{}")
+                parseEnterpriseCredits(d)?:throw RelayError(502,"企业积分响应缺少有效余额")
+            }else{
+                val fmt=java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",java.util.Locale.US)
+                val now=fmt.format(java.util.Date());val end=fmt.format(java.util.Date(System.currentTimeMillis()+365L*101*24*3600*1000))
+                val body=JSONObject().put("PageNumber",1).put("PageSize",100).put("ProductCode","p_tcaca").put("Status",JSONArray().put(0).put(3)).put("PackageEndTimeRangeBegin",now).put("PackageEndTimeRangeEnd",end)
+                val d=envelope(billingBase(a)+"/v2/billing/meter/get-user-resource","POST",billingHeaders(a),body.toString())
+                parsePersonalCredits(d)
+            }
             Store.saveCredits(a,total);return total
         }
         return try{request()}catch(e:RelayError){if(e.status!=401)throw e;a=ready(true);request()}
     }
+
+    fun parseCheckinStatus(data:JSONObject):CheckinStatus = CheckinStatus(
+        active=data.optBoolean("active",false),
+        todayCheckedIn=data.optBoolean("today_checked_in",false),
+        dailyCredit=data.optLong("daily_credit",0),
+        todayCredit=data.optLong("today_credit",0),
+        streakDays=data.optLong("streak_days",0)
+    )
+
+    fun isAlreadyCheckedInMessage(msg:String):Boolean =
+        msg.contains("已签到")||msg.contains("明天再来")||msg.contains("today",true)||msg.contains("already",true)
+
+    fun formatCheckinClaim(data:JSONObject):String {
+        val credit=data.optLong("credit",0)
+        val streak=data.optLong("streak_days",0)
+        return buildString {
+            append("签到成功")
+            if(credit>0)append(" +$credit 积分")
+            if(streak>0)append("（连签 $streak 天）")
+        }
+    }
+
     fun checkin():String {
         var a=ready()
-        fun request():String {return try{envelope((if(a.global)GLOBAL else "https://www.codebuddy.cn")+"/v2/billing/meter/daily-checkin","POST",billingHeaders(a),"{}");Store.lastCheckin="签到成功";Logs.add("每日签到成功");"签到成功"}catch(e:RelayError){if(e.message.contains("已签到")||e.message.contains("today",true)||e.message.contains("already",true)){Store.lastCheckin="今日已签到";Logs.add("今日已签到");"今日已签到"}else throw e}}
+        if(a.global)throw RelayError(400,"国际版暂不支持中转签到，请在官方 WorkBuddy 客户端签到","unsupported_region")
+        if(a.enterpriseId.isNotBlank())throw RelayError(400,"企业版账号无个人每日签到","enterprise_unsupported")
+        fun request():String {
+            val statusData=envelope(billingBase(a)+"/v2/billing/meter/checkin-activity-status","POST",billingHeaders(a),"{}")
+            val st=parseCheckinStatus(statusData)
+            if(!st.active)throw RelayError(400,"当前账号签到活动未开启","checkin_inactive")
+            if(st.todayCheckedIn){
+                val msg=buildString {
+                    append("今日已签到")
+                    if(st.todayCredit>0)append("（+${st.todayCredit} 积分）")
+                    if(st.streakDays>0)append(" · 连签 ${st.streakDays} 天")
+                }
+                Store.lastCheckin=msg;Logs.add(msg);return msg
+            }
+            return try{
+                val d=envelope(billingBase(a)+"/v2/billing/meter/daily-checkin","POST",billingHeaders(a),"{}")
+                val msg=formatCheckinClaim(d)
+                Store.lastCheckin=msg;Logs.add(msg);msg
+            }catch(e:RelayError){
+                if(isAlreadyCheckedInMessage(e.message)){
+                    Store.lastCheckin="今日已签到";Logs.add("今日已签到");"今日已签到"
+                }else throw e
+            }
+        }
         return try{request()}catch(e:RelayError){if(e.status!=401)throw e;a=ready(true);request()}
     }
     /**

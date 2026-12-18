@@ -122,4 +122,61 @@ class AccountStoreTest {
         assertEquals("/v3/config", Upstream.modelsPath(cn()))
         assertEquals("/v3/config", Upstream.modelsPath(gl()))
     }
+
+    @Test
+    fun billingHeadersAlignWithWorkBuddyClient() {
+        val salt = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val headers = Upstream.billingHeaders(cn("u-123"), salt)
+        assertEquals("WorkBuddy/${Upstream.APP_VERSION}", headers["User-Agent"])
+        assertEquals("1", headers["X-CodeBuddy-Request"])
+        assertEquals("WorkBuddy", headers["X-Product"])
+        assertEquals("WorkBuddy", headers["X-IDE-Name"])
+        assertEquals("WorkBuddy", headers["X-IDE-Type"])
+        assertEquals(Upstream.APP_VERSION, headers["X-IDE-Version"])
+        assertEquals("conversation", headers["X-Agent-Purpose"])
+        assertEquals("zh-CN", headers["Accept-Language"])
+        assertEquals("https://www.codebuddy.cn", headers["Origin"])
+        assertEquals(36, headers["X-Machine-ID"]?.length)
+        assertEquals(36, headers["X-Session-ID"]?.length)
+        assertNotEquals(headers["X-Machine-ID"], headers["X-Session-ID"])
+        assertFalse(headers.containsKey("X-No-Enterprise-Id"))
+    }
+
+    @Test
+    fun parseRootResponsePreservesBusinessErrorMessageOnHttp400() {
+        try {
+            Upstream.parseRootResponse(400, """{"code":10001,"msg":"今天已签到，请明天再来"}""")
+            org.junit.Assert.fail("expected RelayError")
+        } catch (e: RelayError) {
+            assertEquals(400, e.status)
+            assertTrue(e.message.contains("今天已签到"))
+            assertTrue(Upstream.isAlreadyCheckedInMessage(e.message))
+        }
+    }
+
+    @Test
+    fun parseCheckinStatusAndClaimFollowUpstreamShape() {
+        val status = Upstream.parseCheckinStatus(
+            JSONObject("""{"active":true,"today_checked_in":true,"daily_credit":100,"today_credit":100,"streak_days":20}""")
+        )
+        assertTrue(status.active)
+        assertTrue(status.todayCheckedIn)
+        assertEquals(100L, status.todayCredit)
+        assertEquals(20L, status.streakDays)
+
+        val text = Upstream.formatCheckinClaim(JSONObject("""{"credit":100,"streak_days":21}"""))
+        assertEquals("签到成功 +100 积分（连签 21 天）", text)
+    }
+
+    @Test
+    fun parsePersonalCreditsFiltersOutNonCreditPackages() {
+        val payload = JSONObject(
+            """{"Response":{"Data":{"Accounts":[
+                {"Unit":"credits","CycleCapacitySize":500,"CycleCapacityRemain":437,"CycleCapacityRemainPrecise":"437.53"},
+                {"Unit":"credit","CapacityRemain":100},
+                {"Unit":"GB","CapacityRemain":9999}
+            ]}}}"""
+        )
+        assertEquals(538L, Upstream.parsePersonalCredits(payload))
+    }
 }

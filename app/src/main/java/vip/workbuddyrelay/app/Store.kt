@@ -54,7 +54,8 @@ data class Config(
     var port: Int = 8318,
     var allowLan: Boolean = false,
     var apiKey: String = "sk-wb-" + Crypto.uuidNoDash(),
-    var keepAliveAudio: Boolean = true
+    var keepAliveAudio: Boolean = true,
+    var deviceSalt: String = Crypto.randomHex(32)
 )
 
 object Store {
@@ -114,10 +115,13 @@ object Store {
         Logs.file = File(dir, "relay.log")
         try {
             val o = read("config.enc")
-            if (o != null) config = Config(
-                o.optInt("port", 8318), o.optBoolean("allowLan"), o.optString("apiKey", config.apiKey),
-                o.optBoolean("keepAliveAudio", true)
-            )
+            if (o != null) {
+                val savedSalt = o.optString("deviceSalt").takeIf { Upstream.isDeviceSalt(it) }
+                config = Config(
+                    o.optInt("port", 8318), o.optBoolean("allowLan"), o.optString("apiKey", config.apiKey),
+                    o.optBoolean("keepAliveAudio", true), savedSalt ?: Crypto.randomHex(32)
+                )
+            }
         } catch (_: Exception) { Logs.add("配置解密失败，请重新设置") }
         loadAccounts()
         loadModels()
@@ -175,8 +179,10 @@ object Store {
     }
 
     @Synchronized fun saveConfig() {
+        if (!Upstream.isDeviceSalt(config.deviceSalt)) config.deviceSalt = Crypto.randomHex(32)
         write("config.enc", JSONObject().put("port", config.port).put("allowLan", config.allowLan)
-            .put("apiKey", config.apiKey).put("keepAliveAudio", config.keepAliveAudio))
+            .put("apiKey", config.apiKey).put("keepAliveAudio", config.keepAliveAudio)
+            .put("deviceSalt", config.deviceSalt))
     }
 
     /** 新增或更新一个账号；保留其它账号，不会把旧账号覆盖掉。 */

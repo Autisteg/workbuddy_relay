@@ -51,6 +51,12 @@ object Logs {
 object Crypto {
     fun uuidNoDash(): String = UUID.randomUUID().toString().replace("-", "")
 
+    fun randomHex(bytes: Int = 32): String {
+        val raw = ByteArray(bytes)
+        SecureRandom().nextBytes(raw)
+        return raw.joinToString("") { "%02x".format(it) }
+    }
+
     fun aesEncrypt(plain: String): String {
         val key = keyStoreKey()
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
